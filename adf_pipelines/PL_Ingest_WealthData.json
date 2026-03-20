@@ -1,0 +1,220 @@
+{
+  "name": "PL_Ingest_WealthData",
+  "description": "Master parameterised pipeline for wealth management data ingestion: raw → ADLS Bronze → Silver → Synapse Gold",
+  "properties": {
+    "parameters": {
+      "ingestion_date": {
+        "type": "string",
+        "defaultValue": "@formatDateTime(utcNow(), 'yyyy-MM-dd')"
+      },
+      "source_system": {
+        "type": "string",
+        "defaultValue": "portfolio_mgmt"
+      },
+      "data_layer": {
+        "type": "string",
+        "defaultValue": "bronze"
+      }
+    },
+    "variables": {
+      "watermark_date": {
+        "type": "String"
+      },
+      "rows_loaded": {
+        "type": "Integer",
+        "defaultValue": 0
+      }
+    },
+    "activities": [
+      {
+        "name": "LKP_GetWatermark",
+        "type": "Lookup",
+        "description": "Get last successful run date for incremental load",
+        "typeProperties": {
+          "source": {
+            "type": "SqlDWSource",
+            "sqlReaderStoredProcedureName": "SP_GetWatermark",
+            "storedProcedureParameters": {
+              "pipeline_name": {
+                "type": "String",
+                "value": "@{concat('PL_', pipeline().parameters.source_system)}"
+              }
+            }
+          },
+          "dataset": {
+            "referenceName": "DS_Synapse_WealthDWH",
+            "type": "DatasetReference"
+          }
+        }
+      },
+      {
+        "name": "SET_WatermarkDate",
+        "type": "SetVariable",
+        "description": "Store watermark date from lookup",
+        "dependsOn": [
+          { "activity": "LKP_GetWatermark", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "variableName": "watermark_date",
+          "value": "@activity('LKP_GetWatermark').output.firstRow.last_run_date"
+        }
+      },
+      {
+        "name": "CPY_BronzeIngestion",
+        "type": "Copy",
+        "description": "Copy raw source files to ADLS Gen2 Bronze layer as Parquet",
+        "dependsOn": [
+          { "activity": "SET_WatermarkDate", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": {
+            "type": "RestSource",
+            "httpRequestTimeout": "00:05:00",
+            "additionalHeaders": {
+              "X-Source-System": "@pipeline().parameters.source_system"
+            }
+          },
+          "sink": {
+            "type": "ParquetSink",
+            "storeSettings": {
+              "type": "AzureBlobFSWriteSettings",
+              "fileNamePrefix": "@{concat('raw/', pipeline().parameters.source_system, '/', formatDateTime(pipeline().parameters.ingestion_date, 'yyyy/MM/dd'), '/data_')}"
+            },
+            "formatSettings": {
+              "type": "ParquetWriteSettings",
+              "maxRowsPerFile": 1000000
+            }
+          },
+          "enableStaging": false,
+          "parallelCopies": 4
+        }
+      },
+      {
+        "name": "DFT_SilverTransform",
+        "type": "ExecuteDataFlow",
+        "description": "Cleanse, deduplicate and type-cast Bronze → Silver via Mapping Data Flow",
+        "dependsOn": [
+          { "activity": "CPY_BronzeIngestion", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "dataflow": {
+            "referenceName": "DF_Bronze_To_Silver",
+            "type": "DataFlowReference",
+            "parameters": {
+              "source_path": "@{concat('raw/', pipeline().parameters.source_system, '/', formatDateTime(pipeline().parameters.ingestion_date, 'yyyy/MM/dd'))}",
+              "sink_path": "@{concat('curated/', pipeline().parameters.source_system, '/', formatDateTime(pipeline().parameters.ingestion_date, 'yyyy/MM/dd'))}",
+              "load_date": "@pipeline().parameters.ingestion_date"
+            }
+          },
+          "compute": {
+            "coreCount": 8,
+            "computeType": "General"
+          },
+          "traceLevel": "Fine"
+        }
+      },
+      {
+        "name": "SP_LoadGoldFacts",
+        "type": "SqlServerStoredProcedure",
+        "description": "Load Silver data into Synapse star schema fact tables",
+        "dependsOn": [
+          { "activity": "DFT_SilverTransform", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "@{concat('SP_Load', if(equals(pipeline().parameters.source_system, 'portfolio_mgmt'), 'HoldingsFact', 'TransactionsFact'))}",
+          "storedProcedureParameters": {
+            "load_date": {
+              "value": "@pipeline().parameters.ingestion_date",
+              "type": "String"
+            }
+          }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_Synapse_WealthDWH",
+          "type": "LinkedServiceReference"
+        }
+      },
+      {
+        "name": "SP_RefreshDimSCD2",
+        "type": "SqlServerStoredProcedure",
+        "description": "Apply SCD Type 2 changes to dimensions",
+        "dependsOn": [
+          { "activity": "SP_LoadGoldFacts", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "SP_RefreshDimClientSCD2",
+          "storedProcedureParameters": {
+            "effective_date": {
+              "value": "@pipeline().parameters.ingestion_date",
+              "type": "String"
+            }
+          }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_Synapse_WealthDWH",
+          "type": "LinkedServiceReference"
+        }
+      },
+      {
+        "name": "SP_UpdateWatermarkOnSuccess",
+        "type": "SqlServerStoredProcedure",
+        "description": "Record successful run in watermark table",
+        "dependsOn": [
+          { "activity": "SP_RefreshDimSCD2", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "SP_UpdateWatermark",
+          "storedProcedureParameters": {
+            "pipeline_name": {
+              "value": "@{concat('PL_', pipeline().parameters.source_system)}",
+              "type": "String"
+            },
+            "run_date": {
+              "value": "@pipeline().parameters.ingestion_date",
+              "type": "String"
+            },
+            "status": {
+              "value": "Success",
+              "type": "String"
+            }
+          }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_Synapse_WealthDWH",
+          "type": "LinkedServiceReference"
+        }
+      },
+      {
+        "name": "ACT_FailureHandler",
+        "type": "SqlServerStoredProcedure",
+        "description": "Record failed run in watermark table",
+        "dependsOn": [
+          { "activity": "SP_LoadGoldFacts", "dependencyConditions": ["Failed"] },
+          { "activity": "DFT_SilverTransform", "dependencyConditions": ["Failed"] },
+          { "activity": "CPY_BronzeIngestion", "dependencyConditions": ["Failed"] }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "SP_UpdateWatermark",
+          "storedProcedureParameters": {
+            "pipeline_name": {
+              "value": "@{concat('PL_', pipeline().parameters.source_system)}",
+              "type": "String"
+            },
+            "run_date": {
+              "value": "@pipeline().parameters.ingestion_date",
+              "type": "String"
+            },
+            "status": {
+              "value": "Failed",
+              "type": "String"
+            }
+          }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_Synapse_WealthDWH",
+          "type": "LinkedServiceReference"
+        }
+      }
+    ]
+  }
+}

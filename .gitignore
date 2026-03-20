@@ -1,0 +1,9 @@
+sample_data/*.csv
+__pycache__/
+*.pyc
+.env
+.venv/
+*.egg-info/
+dist/
+build/
+.DS_Store
